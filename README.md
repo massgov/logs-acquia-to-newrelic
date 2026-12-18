@@ -36,18 +36,32 @@ Can be used described here, or moved to a new file. If moved, add reference to `
 
 #### Usage
 
+```sh
 ./index.php mass:logstream --logtypes=varnish-request --logtypes=drupal-watchdog
+```
 
-- Other logtypes can be fetched but their records are not parsed correctly as they don't get delivered in JSON but rather in unparsed log lines.
-- Redirect stdOut if you don't want to see log lines in the console.
+Redirect standard output to suppress console logs.
+
+#### Log types
+
+Repeat `--logtypes` to select multiple types on the command line, or set `LOG_TYPES` to a comma-separated list. Explicit `--logtypes` options take precedence. With neither set, the collector requests all eight types below as Acquia offers them. The list comes from the `typhonius/acquia-logstream` dependency.
+
+| Value | Log stream |
+| --- | --- |
+| `bal-request` | Load balancer requests |
+| `varnish-request` | Varnish requests |
+| `apache-request` | Apache requests |
+| `apache-error` | Apache errors |
+| `php-error` | PHP errors |
+| `drupal-watchdog` | Drupal Watchdog events |
+| `drupal-request` | Drupal requests |
+| `mysql-slow` | MySQL slow queries |
 
 #### Required Environment variables
 - AC_API2_KEY
 - AC_API2_SECRET
 - AC_API_ENVIRONMENT_UUID (see Prod entry in self.site.yml)
 - NR_LICENSE_KEY
-
-Set `LOG_TYPES=drupal-watchdog` for the Drupal Watchdog ECS service and `LOG_TYPES=varnish-request` for the Varnish ECS service. `LOG_TYPES` also accepts a comma-separated list. Explicit `--logtypes` options take precedence. With neither set, the collector subscribes to all supported log types.
 
 #### Connection timeouts and retries
 
