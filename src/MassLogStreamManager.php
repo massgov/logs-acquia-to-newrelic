@@ -115,14 +115,41 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
                 $loop->cancelTimer($handshakeTimeout);
                 $handshakeCompleted = true;
 
-                $conn->on('message', function (MessageInterface $msg) use ($conn, &$subscribedAt) {
+                $subscriptionTimeout = $loop->addTimer($this->getTimeout(), function () use ($conn) {
+                    $this->output->writeln(sprintf('Acquia WebSocket subscription timed out after %ds.', $this->getTimeout()));
+                    $conn->close();
+                });
+
+                $pendingSubscriptions = [];
+                $conn->on('message', function (MessageInterface $msg) use ($conn, $loop, $subscriptionTimeout, &$subscribedAt, &$pendingSubscriptions) {
                     if ($send = $this->processMessage($msg)) {
                         $conn->send($send);
-                        $subscribedAt ??= hrtime(true);
+                        if ($subscribedAt === null) {
+                            $enable = json_decode($send);
+                            if (is_string($enable->server ?? null) && is_string($enable->type ?? null)) {
+                                $pendingSubscriptions[$enable->server][$enable->type] = true;
+                            }
+                        }
+                        return;
+                    }
+
+                    if ($subscribedAt !== null) {
+                        return;
+                    }
+
+                    $reply = json_decode($msg);
+                    $enabled = $reply->msg ?? null;
+                    if (($reply->cmd ?? null) === 'success' && ($enabled->cmd ?? null) === 'enable'
+                        && is_string($enabled->server ?? null) && is_string($enabled->type ?? null)
+                        && isset($pendingSubscriptions[$enabled->server][$enabled->type])) {
+                        $loop->cancelTimer($subscriptionTimeout);
+                        $subscribedAt = hrtime(true);
+                        $pendingSubscriptions = [];
                     }
                 });
 
-                $conn->on('close', function ($code) {
+                $conn->on('close', function ($code) use ($loop, $subscriptionTimeout) {
+                    $loop->cancelTimer($subscriptionTimeout);
                     $this->output->writeln(sprintf('Acquia WebSocket closed (%s).', $code ?: 'no status code'));
                 });
 
@@ -148,9 +175,8 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
             $connection->cancel();
         }
 
-        $stableSubscription = $subscribedAt !== null
-            && hrtime(true) - $subscribedAt >= self::STABLE_CONNECTION_SECONDS * 1_000_000_000;
-        return $this->receivedLog || $stableSubscription;
+        return $subscribedAt !== null && ($this->receivedLog
+            || hrtime(true) - $subscribedAt >= self::STABLE_CONNECTION_SECONDS * 1_000_000_000);
     }
 
     /**
