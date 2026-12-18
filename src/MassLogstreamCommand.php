@@ -7,7 +7,6 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use AcquiaCloudApi\Connector\Client;
-use AcquiaCloudApi\Connector\Connector;
 use AcquiaCloudApi\Endpoints\Logs;
 
 /**
@@ -15,6 +14,8 @@ use AcquiaCloudApi\Endpoints\Logs;
  */
 class MassLogstreamCommand extends Command
 {
+    private const DEFAULT_MAX_CONSECUTIVE_FAILURES = 10;
+
     protected static $defaultName = 'mass:logstream';
 
     protected function configure()
@@ -55,7 +56,15 @@ class MassLogstreamCommand extends Command
             throw new \RuntimeException('AC_API2_KEY, AC_API2_SECRET and AC_API_ENVIRONMENT_UUID are required.');
         }
 
-        $connector = new Connector($config);
+        $configuredLimit = (string) getenv('MAX_CONSECUTIVE_FAILURES');
+        $failureLimit = $configuredLimit === ''
+            ? self::DEFAULT_MAX_CONSECUTIVE_FAILURES
+            : filter_var($configuredLimit, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($failureLimit === false) {
+            throw new \RuntimeException('MAX_CONSECUTIVE_FAILURES must be a positive integer.');
+        }
+
+        $connector = new AcquiaConnector($config);
         $client = Client::factory($connector);
 
         $client->addOption('headers', [
@@ -65,10 +74,8 @@ class MassLogstreamCommand extends Command
                 $this->getApplication()->getVersion()
             )
         ]);
-        $client->addOption('timeout', 15);
-
         $logs = new Logs($client);
-        $logstream = new MassLogStreamManager($input, $output, static fn () => $logs->stream($environment));
+        $logstream = new MassLogStreamManager($input, $output, static fn () => $logs->stream($environment), $failureLimit);
 
         $logtypes = $input->getOption('logtypes');
         if ($logtypes === []) {
