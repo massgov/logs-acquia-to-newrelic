@@ -36,7 +36,8 @@ Can be used described here, or moved to a new file. If moved, add reference to `
 - AC_API2_SECRET
 - AC_API_ENVIRONMENT_UUID (see Prod entry in self.site.yml)
 - NR_LICENSE_KEY
-- LOG_TYPES (e.g. `varnish-request,drupal-watchdog`)
+
+Set `LOG_TYPES=drupal-watchdog` for the Drupal Watchdog ECS service and `LOG_TYPES=varnish-request` for the Varnish ECS service. `LOG_TYPES` also accepts a comma-separated list. Explicit `--logtypes` options take precedence. With neither set, the collector subscribes to all supported log types.
 
 #### Docker image
 See [Docker Hub](https://hub.docker.com/repository/docker/massgov/logs-acquia-to-newrelic) for a containerized version of this command.

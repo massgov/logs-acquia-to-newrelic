@@ -4,26 +4,36 @@
 namespace Massgov\LogsAcquiaToNewrelic;
 
 
+use AcquiaCloudApi\Exception\NonJsonResponseException;
+use AcquiaCloudApi\Response\LogstreamResponse;
+use Closure;
 use Monolog\Handler\BufferHandler;
 use Monolog\Logger;
 use NewRelic\Monolog\Enricher\{Handler, Processor};
 use Ratchet\Client\Connector as WebSocketConnector;
 use Ratchet\Client\WebSocket;
 use Ratchet\RFC6455\Messaging\MessageInterface;
-use React\EventLoop\Factory as EventLoop;
+use React\EventLoop\Loop;
+use React\EventLoop\LoopInterface;
 use React\Socket\Connector as SocketConnector;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 
 class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
 {
-    protected Logger $log;
-    private string $streamUrl;
+    private const INITIAL_RETRY_DELAY = 2;
+    private const MAX_RETRY_DELAY = 30;
+    private const STABLE_CONNECTION_SECONDS = 30;
 
-    public function __construct(InputInterface $input, OutputInterface $output, string $streamUrl)
-    {
+    protected Logger $log;
+
+    /** @param Closure(): LogstreamResponse $fetchStream */
+    public function __construct(
+        InputInterface $input,
+        private readonly OutputInterface $output,
+        private readonly Closure $fetchStream,
+    ) {
         parent::__construct($input, $output);
-        $this->streamUrl = $streamUrl;
         $log = new Logger('log');
         $log->pushProcessor(new Processor);
         $handler = new Handler;
@@ -33,39 +43,101 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
         $this->log = $log;
     }
 
-    /**
-     * Uses the API-provided URL instead of the parent class's fixed endpoint.
-     */
-    public function stream()
+    public function stream(): void
     {
-        $loop = EventLoop::create();
-        $socketConnector = new SocketConnector($loop, [
+        $loop = Loop::get();
+        $socketConnector = new SocketConnector([
             'dns' => $this->getDns(),
             'timeout' => $this->getTimeout(),
-        ]);
+        ], $loop);
         $connector = new WebSocketConnector($loop, $socketConnector);
 
-        $connector($this->streamUrl)->then(
-            function (WebSocket $conn) {
+        $retryDelay = self::INITIAL_RETRY_DELAY;
+        while (true) {
+            $connectedSeconds = $this->streamOnce($loop, $connector);
+            if ($connectedSeconds >= self::STABLE_CONNECTION_SECONDS) {
+                $retryDelay = self::INITIAL_RETRY_DELAY;
+            }
+
+            $seconds = random_int(intdiv($retryDelay, 2), $retryDelay);
+            $this->output->writeln(sprintf('Reconnecting to Acquia in %ds.', $seconds));
+            sleep($seconds);
+            $retryDelay = min($retryDelay * 2, self::MAX_RETRY_DELAY);
+        }
+    }
+
+    private function streamOnce(LoopInterface $loop, WebSocketConnector $connector): float
+    {
+        try {
+            $stream = ($this->fetchStream)()->logstream;
+        } catch (\Throwable $error) {
+            // The API error message can contain credentials or response data.
+            $status = $error instanceof NonJsonResponseException
+                ? sprintf(', HTTP %d', $error->getResponse()->getStatusCode())
+                : '';
+            $this->output->writeln(sprintf('Could not fetch Acquia stream details (%s%s).', $error::class, $status));
+            return 0.0;
+        }
+
+        try {
+            $url = $stream->url ?? null;
+            $params = $stream->params ?? null;
+            if (!is_string($url) || $url === '' || !($params instanceof \stdClass)) {
+                throw new \UnexpectedValueException('The Acquia response is missing WebSocket connection details.');
+            }
+            $this->setParams($params);
+            $auth = json_encode($this->getAuthArray(), JSON_THROW_ON_ERROR);
+            $connection = $connector($url);
+        } catch (\Throwable $error) {
+            // Exceptions can include signed connection details or API response bodies.
+            $this->output->writeln(sprintf('Could not prepare the Acquia stream (%s).', $error::class));
+            return 0.0;
+        }
+
+        $connectedAt = null;
+        $handshakeFailure = null;
+        $handshakeTimeout = $loop->addTimer($this->getTimeout(), function () use ($connection, &$handshakeFailure) {
+            $handshakeFailure = sprintf('Acquia WebSocket handshake timed out after %ds.', $this->getTimeout());
+            $connection->cancel();
+        });
+        $connection->then(
+            function (WebSocket $conn) use ($loop, $handshakeTimeout, $auth, &$connectedAt) {
+                $loop->cancelTimer($handshakeTimeout);
+                $connectedAt = hrtime(true);
+
                 $conn->on('message', function (MessageInterface $msg) use ($conn) {
                     if ($send = $this->processMessage($msg)) {
                         $conn->send($send);
                     }
                 });
 
-                $conn->on('close', function ($code = null, $reason = null) {
-                    echo "Connection closed ({$code} - {$reason})\n";
+                $conn->on('close', function ($code) {
+                    $this->output->writeln(sprintf('Acquia WebSocket closed (%s).', $code ?: 'no status code'));
                 });
 
-                $conn->send(json_encode($this->getAuthArray()));
+                $conn->send($auth);
+                $this->output->writeln('Connected to the Acquia WebSocket.');
             },
-            function (\Exception $e) use ($loop) {
-                echo "Could not connect: {$e->getMessage()}\n";
-                $loop->stop();
+            function (\Throwable $error) use ($loop, $handshakeTimeout, &$handshakeFailure) {
+                $loop->cancelTimer($handshakeTimeout);
+                $this->output->writeln($handshakeFailure ?? sprintf('Acquia WebSocket handshake failed (%s).', $error::class));
             }
         );
 
-        $loop->run();
+        try {
+            // Let the connection finish closing before fetching new details.
+            $loop->run();
+        } catch (\Throwable $error) {
+            if ($connectedAt !== null) {
+                throw $error;
+            }
+
+            // Pawl can throw from its upgrade response parser before settling the promise.
+            $handshakeFailure = sprintf('Acquia WebSocket handshake failed (%s).', $error::class);
+            $connection->cancel();
+        }
+
+        return $connectedAt === null ? 0.0 : (hrtime(true) - $connectedAt) / 1_000_000_000;
     }
 
     /**
@@ -74,6 +146,16 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
     protected function processMessage($msg)
     {
         $message = json_decode($msg);
+        if (($message->cmd ?? null) === 'error') {
+            $this->output->writeln('Acquia WebSocket reported a protocol error.');
+            return null;
+        }
+        // Control messages may contain authentication data. Only pass log lines and
+        // stream announcements to the parent, which can print raw messages in debug mode.
+        if (!in_array($message->cmd ?? null, ['line', 'available'], true)) {
+            return null;
+        }
+
         if ($message->cmd === 'line') {
             if ($message->log_type == 'varnish-request') {
               $json = $this->processVarnish($message->text);
