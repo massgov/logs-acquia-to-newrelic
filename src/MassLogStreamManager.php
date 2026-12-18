@@ -22,10 +22,13 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
 {
     private const INITIAL_RETRY_DELAY = 2;
     private const MAX_RETRY_DELAY = 30;
-    private const STABLE_CONNECTION_SECONDS = 30;
+    private const WATCHDOG_INACTIVITY_SECONDS = 3600;
+    private const WATCHDOG_RECOVERY_SECONDS = 120;
 
     protected Logger $log;
-    private bool $receivedLog = false;
+    private ?int $watchdogInactivitySince = null;
+    private bool $watchdogInactivityReported = false;
+    private bool $varnishPreviouslyConfirmed = false;
 
     /** @param Closure(): LogstreamResponse $fetchStream */
     public function __construct(
@@ -56,8 +59,13 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
         $retryDelay = self::INITIAL_RETRY_DELAY;
         $consecutiveFailures = 0;
         while (true) {
-            $this->receivedLog = false;
-            if ($this->streamOnce($loop, $connector)) {
+            $this->reportWatchdogInactivityIfDue();
+            $healthy = $this->streamOnce($loop, $connector);
+            if ($this->reportWatchdogInactivityIfDue()) {
+                $healthy = false;
+            }
+
+            if ($healthy) {
                 $consecutiveFailures = 0;
                 $retryDelay = self::INITIAL_RETRY_DELAY;
             } elseif (++$consecutiveFailures >= $this->failureLimit) {
@@ -65,6 +73,10 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
             }
 
             $seconds = random_int(intdiv($retryDelay, 2), $retryDelay);
+            $remaining = $this->watchdogSecondsRemaining();
+            if (!$this->watchdogInactivityReported && $remaining !== null) {
+                $seconds = min($seconds, (int) ceil(max(0, $remaining)));
+            }
             $this->output->writeln(sprintf('Reconnecting to Acquia in %ds.', $seconds));
             sleep($seconds);
             $retryDelay = min($retryDelay * 2, self::MAX_RETRY_DELAY);
@@ -104,54 +116,17 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
         }
 
         $handshakeCompleted = false;
-        $subscribedAt = null;
+        $subscriptions = new LogStreamSubscriptions($this->varnishPreviouslyConfirmed);
         $handshakeFailure = null;
         $handshakeTimeout = $loop->addTimer($this->getTimeout(), function () use ($connection, &$handshakeFailure) {
             $handshakeFailure = sprintf('Acquia WebSocket handshake timed out after %ds.', $this->getTimeout());
             $connection->cancel();
         });
         $connection->then(
-            function (WebSocket $conn) use ($loop, $handshakeTimeout, $auth, &$handshakeCompleted, &$subscribedAt) {
+            function (WebSocket $conn) use ($loop, $handshakeTimeout, $auth, $subscriptions, &$handshakeCompleted) {
                 $loop->cancelTimer($handshakeTimeout);
                 $handshakeCompleted = true;
-
-                $subscriptionTimeout = $loop->addTimer($this->getTimeout(), function () use ($conn) {
-                    $this->output->writeln(sprintf('Acquia WebSocket subscription timed out after %ds.', $this->getTimeout()));
-                    $conn->close();
-                });
-
-                $pendingSubscriptions = [];
-                $conn->on('message', function (MessageInterface $msg) use ($conn, $loop, $subscriptionTimeout, &$subscribedAt, &$pendingSubscriptions) {
-                    if ($send = $this->processMessage($msg)) {
-                        $conn->send($send);
-                        if ($subscribedAt === null) {
-                            $enable = json_decode($send);
-                            if (is_string($enable->server ?? null) && is_string($enable->type ?? null)) {
-                                $pendingSubscriptions[$enable->server][$enable->type] = true;
-                            }
-                        }
-                        return;
-                    }
-
-                    if ($subscribedAt !== null) {
-                        return;
-                    }
-
-                    $reply = json_decode($msg);
-                    $enabled = $reply->msg ?? null;
-                    if (($reply->cmd ?? null) === 'success' && ($enabled->cmd ?? null) === 'enable'
-                        && is_string($enabled->server ?? null) && is_string($enabled->type ?? null)
-                        && isset($pendingSubscriptions[$enabled->server][$enabled->type])) {
-                        $loop->cancelTimer($subscriptionTimeout);
-                        $subscribedAt = hrtime(true);
-                        $pendingSubscriptions = [];
-                    }
-                });
-
-                $conn->on('close', function ($code) use ($loop, $subscriptionTimeout) {
-                    $loop->cancelTimer($subscriptionTimeout);
-                    $this->output->writeln(sprintf('Acquia WebSocket closed (%s).', $code ?: 'no status code'));
-                });
+                $this->listenForSubscriptions($conn, $loop, $subscriptions);
 
                 $conn->send($auth);
                 $this->output->writeln('Connected to the Acquia WebSocket.');
@@ -175,16 +150,195 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
             $connection->cancel();
         }
 
-        return $subscribedAt !== null && ($this->receivedLog
-            || hrtime(true) - $subscribedAt >= self::STABLE_CONNECTION_SECONDS * 1_000_000_000);
+        return $subscriptions->isHealthy($this->watchdogInactivityReported);
+    }
+
+    private function listenForSubscriptions(
+        WebSocket $conn,
+        LoopInterface $loop,
+        LogStreamSubscriptions $subscriptions,
+    ): void {
+        $watchdogTimer = null;
+        $scheduleWatchdogTimer = function () use ($conn, $loop, &$watchdogTimer) {
+            $remaining = $this->watchdogSecondsRemaining();
+            if ($remaining === null) {
+                return;
+            }
+            if ($watchdogTimer !== null) {
+                $loop->cancelTimer($watchdogTimer);
+            }
+            // The inactivity deadline can expire while connection setup is in progress.
+            if (!$this->watchdogInactivityReported && $remaining <= 0) {
+                $this->reportWatchdogInactivity();
+            }
+            $seconds = $this->watchdogInactivityReported ? self::WATCHDOG_RECOVERY_SECONDS : $remaining;
+            $watchdogTimer = $loop->addTimer($seconds, function () use ($conn) {
+                $this->reportWatchdogInactivity();
+                $conn->close();
+            });
+        };
+        $scheduleWatchdogTimer();
+        $varnishOfferTimer = null;
+        $checkSubscriptions = function () use ($conn, $subscriptions, &$varnishOfferTimer) {
+            $waitingForVarnishOffer = $varnishOfferTimer !== null;
+            $unavailable = $subscriptions->unavailableLogTypes($waitingForVarnishOffer);
+            if ($unavailable !== []) {
+                $this->output->writeln(sprintf('Acquia has no usable subscription for %s.', implode(', ', $unavailable)));
+                $conn->close();
+            } elseif (!$waitingForVarnishOffer && !$subscriptions->hasConfirmedSubscription()) {
+                if ($subscriptions->hasWatchdogSource()) {
+                    $this->output->writeln('Waiting for Drupal Watchdog log activity.', OutputInterface::VERBOSITY_VERBOSE);
+                    return;
+                }
+                $this->output->writeln(sprintf('Acquia WebSocket subscription timed out after %ds.', $this->getTimeout()));
+                $conn->close();
+            }
+        };
+        $subscriptionTimer = null;
+        $checkAfterSetup = function () use ($checkSubscriptions, &$subscriptionTimer) {
+            $subscriptionTimer = null;
+            $checkSubscriptions();
+        };
+        $subscriptionTimer = $loop->addTimer($this->getTimeout(), function () use (
+            $loop, $subscriptions, $checkAfterSetup, $checkSubscriptions, &$varnishOfferTimer,
+        ) {
+            $logTypes = $this->getLogTypeFilter();
+            $streamsOtherLogTypes = $logTypes === [] || array_diff($logTypes, ['varnish-request']) !== [];
+            if ($this->varnishPreviouslyConfirmed && !$subscriptions->hasRequestsFor('varnish-request')
+                && $streamsOtherLogTypes) {
+                $varnishOfferTimer = $loop->addTimer($this->getTimeout(), function () use ($checkSubscriptions, &$varnishOfferTimer) {
+                    $varnishOfferTimer = null;
+                    $checkSubscriptions();
+                });
+            }
+            $checkAfterSetup();
+        });
+
+        $conn->on('message', function (MessageInterface $msg) use (
+            $conn, $loop, $subscriptions, $scheduleWatchdogTimer, $checkSubscriptions, $checkAfterSetup,
+            &$subscriptionTimer, &$varnishOfferTimer,
+        ) {
+            $message = json_decode($msg);
+            if (!is_object($message)) {
+                return;
+            }
+
+            if ($send = $this->processMessage($msg, $message)) {
+                $type = $message->type ?? null;
+                $server = $message->server ?? null;
+                if (is_string($type) && is_string($server)) {
+                    // Switch from waiting for the late offer to a full confirmation window.
+                    if ($type === 'varnish-request' && $varnishOfferTimer !== null) {
+                        $loop->cancelTimer($varnishOfferTimer);
+                        $varnishOfferTimer = null;
+                        if ($subscriptionTimer !== null) {
+                            $loop->cancelTimer($subscriptionTimer);
+                            $subscriptionTimer = null;
+                        }
+                    }
+                    // Acquia can announce a log type after the initial setup window.
+                    if ($subscriptionTimer === null && !$subscriptions->hasRequestsFor($type)
+                        && in_array($type, ['drupal-watchdog', 'varnish-request'], true)) {
+                        $subscriptionTimer = $loop->addTimer($this->getTimeout(), $checkAfterSetup);
+                    }
+                    $subscriptions->request($type, $server);
+                    if ($type === 'drupal-watchdog' && $this->watchdogInactivitySince === null) {
+                        $this->watchdogInactivitySince = hrtime(true);
+                        $scheduleWatchdogTimer();
+                    }
+                }
+                $conn->send($send);
+                return;
+            }
+
+            $command = $message->cmd ?? null;
+            $isLog = $command === 'line';
+            $source = $isLog ? $message : $this->subscriptionReply($message);
+            $type = $source->log_type ?? $source->type ?? null;
+            $server = $source->server ?? null;
+            if (!is_string($type) || !is_string($server) || !$subscriptions->hasRequest($type, $server)) {
+                return;
+            }
+
+            if ($command === 'error') {
+                $subscriptions->reject($type, $server);
+                if ($subscriptionTimer === null) {
+                    $checkSubscriptions();
+                }
+                return;
+            }
+
+            $subscriptions->confirm($type, $server, $isLog);
+            if ($type === 'varnish-request') {
+                $this->varnishPreviouslyConfirmed = true;
+            }
+            if ($isLog && $type === 'drupal-watchdog') {
+                $this->watchdogInactivitySince = hrtime(true);
+                $this->watchdogInactivityReported = false;
+                $scheduleWatchdogTimer();
+            }
+        });
+
+        $conn->on('close', function ($code) use ($conn, $loop, &$subscriptionTimer, &$varnishOfferTimer, &$watchdogTimer) {
+            $conn->removeAllListeners('message');
+            if ($subscriptionTimer !== null) {
+                $loop->cancelTimer($subscriptionTimer);
+            }
+            if ($varnishOfferTimer !== null) {
+                $loop->cancelTimer($varnishOfferTimer);
+            }
+            if ($watchdogTimer !== null) {
+                $loop->cancelTimer($watchdogTimer);
+            }
+            $this->output->writeln(sprintf('Acquia WebSocket closed (%s).', $code ?: 'no status code'));
+        });
+    }
+
+    private function watchdogSecondsRemaining(): ?float
+    {
+        return $this->watchdogInactivitySince === null ? null
+            : self::WATCHDOG_INACTIVITY_SECONDS - (hrtime(true) - $this->watchdogInactivitySince) / 1_000_000_000;
+    }
+
+    private function reportWatchdogInactivityIfDue(): bool
+    {
+        $remaining = $this->watchdogSecondsRemaining();
+        if ($this->watchdogInactivityReported || $remaining === null || $remaining > 0) {
+            return false;
+        }
+
+        $this->reportWatchdogInactivity();
+        return true;
+    }
+
+    private function reportWatchdogInactivity(): void
+    {
+        $this->output->writeln($this->watchdogInactivityReported
+            ? 'No matching Drupal Watchdog logs after reconnecting.'
+            : 'No matching Drupal Watchdog logs for one hour.');
+        $this->watchdogInactivityReported = true;
+    }
+
+    private function subscriptionReply(object $message): ?object
+    {
+        $request = match ($message->cmd ?? null) {
+            'success' => $message->msg ?? null,
+            'error' => $message->during ?? null,
+            default => null,
+        };
+        if (is_string($request)) {
+            $request = json_decode($request);
+        }
+
+        return ($request->cmd ?? null) === 'enable' ? $request : null;
     }
 
     /**
      * Customized to buffer each message to Monolog (and on to New Relic from there).
      */
-    protected function processMessage($msg)
+    protected function processMessage($msg, ?object $message = null)
     {
-        $message = json_decode($msg);
+        $message ??= json_decode($msg);
         if (($message->cmd ?? null) === 'error') {
             $this->output->writeln('Acquia WebSocket reported a protocol error.');
             return null;
@@ -196,13 +350,13 @@ class MassLogStreamManager extends \AcquiaLogstream\LogstreamManager
         }
 
         if ($message->cmd === 'line') {
-            $this->receivedLog = true;
-            if ($message->log_type == 'varnish-request') {
+            $logType = $message->log_type ?? $message->type ?? null;
+            if ($logType === 'varnish-request') {
               $json = $this->processVarnish($message->text);
               $verb = $message->http_status >= 400 ? 'error' : 'info';
               $this->log->$verb($json);
             }
-            elseif ($message->log_type == 'drupal-watchdog') {
+            elseif ($logType === 'drupal-watchdog') {
               $this->processWatchdog($message->text);
             }
         }

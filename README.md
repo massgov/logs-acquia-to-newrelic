@@ -2,12 +2,22 @@
 
 ## Table of Contents
 - [Overview](#overview)
+- [Tests](#tests)
 - [Project Contacts](#project-contacts)
 - [Knowledge History](#knowledge-history)
 
 
 ## Overview
 Fetch logs from Acquia Log stream, massage, and POST to New Relic Logs.
+
+
+## Tests
+
+From the repository root, run the subscription regression test with the supported PHP 8.3 CLI.
+
+```sh
+php tests/LogStreamSubscriptionsTest.php
+```
 
 
 ## Project Contacts
@@ -39,7 +49,13 @@ Can be used described here, or moved to a new file. If moved, add reference to `
 
 Set `LOG_TYPES=drupal-watchdog` for the Drupal Watchdog ECS service and `LOG_TYPES=varnish-request` for the Varnish ECS service. `LOG_TYPES` also accepts a comma-separated list. Explicit `--logtypes` options take precedence. With neither set, the collector subscribes to all supported log types.
 
-`MAX_CONSECUTIVE_FAILURES` controls how many consecutive failed connection attempts cause the collector to exit with an error. It defaults to `10`. After the WebSocket upgrade, Acquia has 10 seconds to confirm a requested subscription. Receiving a log or keeping a confirmed subscription open for 30 seconds resets the count. Acquia OAuth and logstream API requests each have a 15-second timeout. An HTTP 401 from the logstream API triggers one retry with a fresh OAuth token. Confirmed credential rejections cause an immediate exit.
+#### Connection timeouts and retries
+
+1. **Fetch connection details.** Each Acquia OAuth or logstream API request has 15 seconds. Each connection attempt fetches a fresh WebSocket URL and authentication parameters. A logstream API HTTP 401 triggers one retry with a fresh OAuth token. Confirmed credential rejections end the collector immediately.
+2. **Open the WebSocket.** The WebSocket handshake has 10 seconds to complete the HTTP upgrade.
+3. **Confirm subscriptions.** A 10-second setup window starts after the upgrade. If Acquia first offers Watchdog or Varnish outside setup, the collector reopens the window for 10 seconds. An Acquia acknowledgment or a matching log line confirms a subscription. On a mixed reconnect, previously confirmed Varnish has up to 20 seconds after the upgrade to be offered. A Varnish offer that arrives in the extra window gets 10 seconds to confirm. The collector retries if the expected offer or confirmation misses its deadline. Requested Watchdog needs a pending or confirmed source, so a quiet Watchdog can stay connected without an acknowledgment.
+4. **Watch for Watchdog activity.** The one-hour inactivity clock starts with the first Watchdog subscription request, continues across reconnects, and resets only on a matching Watchdog line. After that deadline, an upgraded WebSocket has two minutes to receive a matching Watchdog line, including when the deadline expires during its setup. If the recovery window expires, the collector closes the socket and counts the attempt as a failure.
+5. **Reconnect or exit.** The first retry waits a random 1–2 seconds. The delay range doubles on consecutive failures up to 15–30 seconds. The wait can be shortened as the Watchdog inactivity deadline approaches. A matching log or 30 seconds after subscription confirmation normally resets the failure count and retry delay. If an expected Varnish or requested Watchdog subscription remains unavailable, or Watchdog is still in recovery, the attempt counts as failed unless it received a matching line for the affected type. The collector exits after `MAX_CONSECUTIVE_FAILURES` consecutive failures, which defaults to 10.
 
 #### Docker image
 See [Docker Hub](https://hub.docker.com/repository/docker/massgov/logs-acquia-to-newrelic) for a containerized version of this command.
