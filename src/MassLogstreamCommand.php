@@ -2,13 +2,11 @@
 
 namespace Massgov\LogsAcquiaToNewrelic;
 
-use AcquiaLogstream\LogstreamManager;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use AcquiaCloudApi\Connector\Client;
-use AcquiaCloudApi\Connector\Connector;
 use AcquiaCloudApi\Endpoints\Logs;
 
 /**
@@ -16,6 +14,7 @@ use AcquiaCloudApi\Endpoints\Logs;
  */
 class MassLogstreamCommand extends Command
 {
+    private const DEFAULT_MAX_CONSECUTIVE_FAILURES = 10;
 
     protected static $defaultName = 'mass:logstream';
 
@@ -27,17 +26,7 @@ class MassLogstreamCommand extends Command
                 'logtypes',
                 't',
                 InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY,
-                'Log types to stream',
-                [
-                    'bal-request',
-                    'varnish-request',
-                    'apache-request',
-                    'apache-error',
-                    'php-error',
-                    'drupal-watchdog',
-                    'drupal-request',
-                    'mysql-slow'
-                ]
+                'Log types to stream (defaults to LOG_TYPES or all supported types)'
             )
             ->addOption(
                 'servers',
@@ -62,8 +51,20 @@ class MassLogstreamCommand extends Command
             'key' => getenv('AC_API2_KEY'),
             'secret' => getenv('AC_API2_SECRET'),
         ];
+        $environment = getenv('AC_API_ENVIRONMENT_UUID');
+        if (!$config['key'] || !$config['secret'] || !$environment) {
+            throw new \RuntimeException('AC_API2_KEY, AC_API2_SECRET and AC_API_ENVIRONMENT_UUID are required.');
+        }
 
-        $connector = new Connector($config);
+        $configuredLimit = (string) getenv('MAX_CONSECUTIVE_FAILURES');
+        $failureLimit = $configuredLimit === ''
+            ? self::DEFAULT_MAX_CONSECUTIVE_FAILURES
+            : filter_var($configuredLimit, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($failureLimit === false) {
+            throw new \RuntimeException('MAX_CONSECUTIVE_FAILURES must be a positive integer.');
+        }
+
+        $connector = new AcquiaConnector($config);
         $client = Client::factory($connector);
 
         $client->addOption('headers', [
@@ -73,19 +74,15 @@ class MassLogstreamCommand extends Command
                 $this->getApplication()->getVersion()
             )
         ]);
-
         $logs = new Logs($client);
+        $logstream = new MassLogStreamManager($input, $output, static fn () => $logs->stream($environment), $failureLimit);
 
-        $stream = $logs->stream(getenv('AC_API_ENVIRONMENT_UUID'));
-
-        $logstream = new MassLogStreamManager($input, $output, $stream->logstream->url);
-        $logstream->setParams($stream->logstream->params);
-
-        if (!empty($input->getOption('logtypes'))) {
-          $logtypes = $input->getOption('logtypes');
-        }
-        elseif ($logtypes_env = getenv('LOG_TYPES')) {
-          $logtypes = explode(',', $logtypes_env);
+        $logtypes = $input->getOption('logtypes');
+        if ($logtypes === []) {
+            $configuredTypes = trim((string) getenv('LOG_TYPES'));
+            $logtypes = $configuredTypes === ''
+                ? array_keys(MassLogStreamManager::AVAILABLE_TYPES)
+                : array_map('trim', explode(',', $configuredTypes));
         }
 
         $logstream->setLogTypeFilter($logtypes);
